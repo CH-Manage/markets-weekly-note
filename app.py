@@ -309,159 +309,337 @@ def stats_row(df: pd.DataFrame):
     col5.metric("ATR (14)", f"{atr_v:,.2f}")
     col6.metric("MACD Cross", macd_cross)
 
+# ── PDF helpers ───────────────────────────────────────────────────────────────
+def _bias_label(score: float) -> str:
+    if score >= 65: return "Bullish"
+    if score >= 50: return "Mildly Bullish"
+    if score >= 40: return "Neutral"
+    if score >= 25: return "Mildly Bearish"
+    return "Bearish"
+
+def _bias_hex(score: float) -> str:
+    if score >= 65: return "#26a69a"
+    if score >= 50: return "#66bb6a"
+    if score >= 40: return "#ff9800"
+    if score >= 25: return "#ef8c34"
+    return "#ef5350"
+
+def _try_img(fig: go.Figure, w_px: int, h_px: int, w_pt: float, h_pt: float):
+    from reportlab.platypus import Image as RLImage
+    try:
+        img_bytes = fig.to_image(format="png", width=w_px, height=h_px, scale=2)
+        return RLImage(io.BytesIO(img_bytes), width=w_pt, height=h_pt)
+    except Exception as e:
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import Paragraph as RLP
+        return RLP(f"[Chart unavailable: {e}]", getSampleStyleSheet()["Normal"])
+
+
 # ── PDF export ────────────────────────────────────────────────────────────────
-def generate_pdf(df: pd.DataFrame, asset_name: str, fig: go.Figure) -> bytes:
-    from reportlab.lib.pagesizes import A4, landscape
+def generate_pdf(
+    df_gold: pd.DataFrame,
+    df_nq: pd.DataFrame,
+    fig_gold: go.Figure,
+    fig_nq: go.Figure,
+    score_gold: float,
+    bd_gold: dict,
+    score_nq: float,
+    bd_nq: dict,
+) -> bytes:
+    from reportlab.lib.pagesizes import A4
     from reportlab.lib import colors
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import cm
     from reportlab.platypus import (
-        SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
+        SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
+        PageBreak, HRFlowable,
     )
     from reportlab.lib.enums import TA_CENTER, TA_LEFT
 
+    NAVY       = colors.HexColor("#0d1b2a")
+    NAVY_MID   = colors.HexColor("#1a2e44")
+    GOLD_C     = colors.HexColor("#c9a84c")
+    TEAL       = colors.HexColor("#26a69a")
+    RED_C      = colors.HexColor("#ef5350")
+    GRAY       = colors.HexColor("#888888")
+    STRIPE     = colors.HexColor("#f4f6f9")
+    LINE       = colors.HexColor("#dddddd")
+
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
-        buf, pagesize=landscape(A4),
-        leftMargin=1.5 * cm, rightMargin=1.5 * cm,
-        topMargin=1.5 * cm, bottomMargin=1.5 * cm,
+        buf, pagesize=A4,
+        leftMargin=1.8 * cm, rightMargin=1.8 * cm,
+        topMargin=1.5 * cm, bottomMargin=1.8 * cm,
     )
+    W = doc.width   # usable width in points (~17.4 cm)
 
     styles = getSampleStyleSheet()
-    title_style = ParagraphStyle("Title", parent=styles["Heading1"],
-                                 fontSize=18, spaceAfter=6, alignment=TA_CENTER,
-                                 textColor=colors.HexColor("#1a1a2e"))
-    subtitle_style = ParagraphStyle("Sub", parent=styles["Normal"],
-                                    fontSize=10, spaceAfter=14, alignment=TA_CENTER,
-                                    textColor=colors.HexColor("#555555"))
-    section_style = ParagraphStyle("Section", parent=styles["Heading2"],
-                                   fontSize=12, spaceBefore=12, spaceAfter=4,
-                                   textColor=colors.HexColor("#1a1a2e"))
+
+    def P(text, **kw):
+        return Paragraph(text, ParagraphStyle("_p", parent=styles["Normal"], **kw))
+
+    def section_bar(title: str, subtitle: str = ""):
+        content = f"<b>{title}</b>"
+        if subtitle:
+            content += f"  <font size=9 color='#aaaaaa'>{subtitle}</font>"
+        t = Table([[P(content, fontSize=13, textColor=colors.white,
+                      fontName="Helvetica-Bold", leading=18)]],
+                  colWidths=[W])
+        t.setStyle(TableStyle([
+            ("BACKGROUND",    (0, 0), (-1, -1), NAVY),
+            ("TOPPADDING",    (0, 0), (-1, -1), 8),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+            ("LEFTPADDING",   (0, 0), (-1, -1), 10),
+        ]))
+        return t
+
+    def stats_table(df: pd.DataFrame) -> Table:
+        close = float(df["Close"].iloc[-1])
+        prev  = float(df["Close"].iloc[-2])
+        chg   = close - prev
+        pct   = chg / prev * 100
+        rsi_v = float(rsi(df["Close"]).iloc[-1])
+        atr_v = float(atr(df["High"], df["Low"], df["Close"]).iloc[-1])
+        ml, ms, _ = macd(df["Close"])
+        ev = {p: float(ema(df["Close"], p).iloc[-1]) for p in [9, 21, 50, 200]}
+        rows = [
+            ["Last Price",   f"{close:,.2f}",
+             "Period High",  f"{float(df['High'].max()):,.2f}"],
+            ["Change",       f"{chg:+.2f}  ({pct:+.2f}%)",
+             "Period Low",   f"{float(df['Low'].min()):,.2f}"],
+            ["RSI (14)",     f"{rsi_v:.1f}  ({'OB' if rsi_v>70 else 'OS' if rsi_v<30 else 'Neutral'})",
+             "ATR (14)",     f"{atr_v:,.2f}"],
+            ["MACD Line",    f"{float(ml.iloc[-1]):,.4f}",
+             "MACD Signal",  f"{float(ms.iloc[-1]):,.4f}"],
+            ["EMA 9 / 21",   f"{ev[9]:,.2f}  /  {ev[21]:,.2f}",
+             "EMA 50 / 200", f"{ev[50]:,.2f}  /  {ev[200]:,.2f}"],
+        ]
+        CW = W / 4
+        t = Table(rows, colWidths=[CW * 0.9, CW * 1.1, CW * 0.9, CW * 1.1])
+        t.setStyle(TableStyle([
+            ("FONTSIZE",       (0, 0), (-1, -1), 8.5),
+            ("FONTNAME",       (0, 0), (0, -1),  "Helvetica-Bold"),
+            ("FONTNAME",       (2, 0), (2, -1),  "Helvetica-Bold"),
+            ("TEXTCOLOR",      (0, 0), (0, -1),  NAVY),
+            ("TEXTCOLOR",      (2, 0), (2, -1),  NAVY),
+            ("ROWBACKGROUNDS", (0, 0), (-1, -1), [colors.white, STRIPE]),
+            ("GRID",           (0, 0), (-1, -1), 0.4, LINE),
+            ("VALIGN",         (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING",    (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING",   (0, 0), (-1, -1), 5),
+            ("TOPPADDING",     (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING",  (0, 0), (-1, -1), 4),
+        ]))
+        return t
+
+    def levels_table(df: pd.DataFrame) -> Table:
+        sh, sl = pivot_levels(df)
+        rows = [
+            [P("<b>Resistance (Swing Highs)</b>", fontSize=8, textColor=RED_C),
+             P("<b>Support (Swing Lows)</b>",     fontSize=8, textColor=TEAL)]
+        ]
+        for i in range(max(len(sh), len(sl))):
+            r = f"{sh[i]:,.2f}" if i < len(sh) else "—"
+            s = f"{sl[i]:,.2f}" if i < len(sl) else "—"
+            rows.append([r, s])
+        t = Table(rows, colWidths=[W / 2, W / 2])
+        t.setStyle(TableStyle([
+            ("FONTSIZE",       (0, 0), (-1, -1), 8.5),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, STRIPE]),
+            ("GRID",           (0, 0), (-1, -1), 0.4, LINE),
+            ("TOPPADDING",     (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING",  (0, 0), (-1, -1), 4),
+            ("LEFTPADDING",    (0, 0), (-1, -1), 6),
+            ("ALIGN",          (0, 0), (-1, -1), "CENTER"),
+        ]))
+        return t
+
+    def bias_bullets(df: pd.DataFrame, score: float, bd: dict) -> list:
+        items = []
+        ev = {p: float(ema(df["Close"], p).iloc[-1]) for p in [9, 21, 50, 200]}
+        rsi_v = float(rsi(df["Close"]).iloc[-1])
+        ml, ms, _ = macd(df["Close"])
+        atr_v = float(atr(df["High"], df["Low"], df["Close"]).iloc[-1])
+        atr_mean = float(atr(df["High"], df["Low"], df["Close"]).mean())
+        lbl = _bias_label(score)
+        hex_c = _bias_hex(score)
+        items.append(P(
+            f"<b>Composite Bias Score: <font color='{hex_c}'>{score:.1f} / 100 — {lbl}</font></b>  "
+            f"(RSI {bd['RSI']}  |  MACD {bd['MACD Cross']}  |  "
+            f"EMA Stack {bd['EMA Stack']}  |  vs EMA200 {bd['Price vs EMA200']})",
+            fontSize=8.5, leading=13,
+        ))
+        items.append(Spacer(1, 0.15 * cm))
+        bullets = []
+        if ev[9] > ev[21] > ev[50] > ev[200]:
+            bullets.append("EMA stack fully aligned bullish (9 > 21 > 50 > 200) — strong uptrend structure.")
+        elif ev[9] < ev[21] < ev[50] < ev[200]:
+            bullets.append("EMA stack fully aligned bearish (9 < 21 < 50 < 200) — strong downtrend structure.")
+        else:
+            bullets.append("EMA stack mixed — no clear single-direction trend alignment across all periods.")
+        if rsi_v > 70:
+            bullets.append(f"RSI at {rsi_v:.1f} — overbought territory; watch for potential pullback or consolidation.")
+        elif rsi_v < 30:
+            bullets.append(f"RSI at {rsi_v:.1f} — oversold territory; monitor for a potential bounce or reversal.")
+        else:
+            bullets.append(f"RSI at {rsi_v:.1f} — neutral momentum zone, no extreme reading.")
+        if float(ml.iloc[-1]) > float(ms.iloc[-1]):
+            bullets.append("MACD line above signal line — bullish momentum in force.")
+        else:
+            bullets.append("MACD line below signal line — bearish momentum in force.")
+        if atr_v > atr_mean * 1.2:
+            bullets.append(f"ATR ({atr_v:,.2f}) is elevated above its average ({atr_mean:,.2f}) — heightened volatility; widen stops.")
+        else:
+            bullets.append(f"ATR ({atr_v:,.2f}) is within its normal range (avg {atr_mean:,.2f}) — stable volatility conditions.")
+        for b in bullets:
+            items.append(P(f"• {b}", fontSize=8.5, leading=13, leftIndent=8))
+        return items
 
     story = []
 
-    # Title
-    story.append(Paragraph(f"Weekly Market Analysis Report", title_style))
-    story.append(Paragraph(
-        f"{asset_name}  ·  Generated {datetime.now().strftime('%A, %d %B %Y %H:%M UTC')}",
-        subtitle_style,
-    ))
+    # ════════════════════════════════════════════════════════════════════════
+    # COVER PAGE
+    # ════════════════════════════════════════════════════════════════════════
+    story.append(Spacer(1, 1.5 * cm))
 
-    # Chart image (export with kaleido)
-    try:
-        img_bytes = fig.to_image(format="png", width=1100, height=600, scale=1.5)
-        img_buf = io.BytesIO(img_bytes)
-        story.append(Image(img_buf, width=24 * cm, height=13 * cm))
-    except Exception:
-        story.append(Paragraph("⚠ Chart image unavailable (kaleido not installed).", styles["Normal"]))
-
-    story.append(Spacer(1, 0.4 * cm))
-
-    # Key statistics table
-    close = float(df["Close"].iloc[-1])
-    prev  = float(df["Close"].iloc[-2])
-    chg   = close - prev
-    pct   = chg / prev * 100
-    rsi_v = float(rsi(df["Close"]).iloc[-1])
-    atr_v = float(atr(df["High"], df["Low"], df["Close"]).iloc[-1])
-    macd_l, macd_s, macd_h = macd(df["Close"])
-    period_high = float(df["High"].max())
-    period_low  = float(df["Low"].min())
-    swing_highs, swing_lows = pivot_levels(df)
-
-    ema_vals = {p: float(ema(df["Close"], p).iloc[-1]) for p in [9, 21, 50, 200]}
-
-    story.append(Paragraph("Key Statistics", section_style))
-    stat_data = [
-        ["Metric", "Value", "Metric", "Value"],
-        ["Last Price", f"{close:,.2f}", "Period High", f"{period_high:,.2f}"],
-        ["Change", f"{chg:+.2f} ({pct:+.2f}%)", "Period Low", f"{period_low:,.2f}"],
-        ["RSI (14)", f"{rsi_v:.1f} ({'Overbought' if rsi_v > 70 else 'Oversold' if rsi_v < 30 else 'Neutral'})",
-         "ATR (14)", f"{atr_v:,.2f}"],
-        ["MACD Line", f"{float(macd_l.iloc[-1]):,.4f}",
-         "MACD Signal", f"{float(macd_s.iloc[-1]):,.4f}"],
-        ["EMA 9", f"{ema_vals[9]:,.2f}", "EMA 21", f"{ema_vals[21]:,.2f}"],
-        ["EMA 50", f"{ema_vals[50]:,.2f}", "EMA 200", f"{ema_vals[200]:,.2f}"],
-    ]
-    t = Table(stat_data, colWidths=[5 * cm, 5 * cm, 5 * cm, 5 * cm])
-    t.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1a1a2e")),
-        ("TEXTCOLOR",  (0, 0), (-1, 0), colors.white),
-        ("FONTNAME",   (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTSIZE",   (0, 0), (-1, -1), 9),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f4f4f8")]),
-        ("GRID",       (0, 0), (-1, -1), 0.5, colors.HexColor("#cccccc")),
-        ("VALIGN",     (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 6),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-        ("TOPPADDING",  (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    # Main header block
+    hdr = Table(
+        [["MARKETS RESEARCH"], ["Weekly Note"]],
+        colWidths=[W],
+    )
+    hdr.setStyle(TableStyle([
+        ("BACKGROUND",    (0, 0), (-1, 0), NAVY),
+        ("BACKGROUND",    (0, 1), (-1, 1), NAVY_MID),
+        ("TEXTCOLOR",     (0, 0), (-1, 0), colors.white),
+        ("TEXTCOLOR",     (0, 1), (-1, 1), GOLD_C),
+        ("FONTNAME",      (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTNAME",      (0, 1), (-1, 1), "Helvetica-Bold"),
+        ("FONTSIZE",      (0, 0), (-1, 0), 30),
+        ("FONTSIZE",      (0, 1), (-1, 1), 17),
+        ("TOPPADDING",    (0, 0), (-1, 0), 22),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 10),
+        ("TOPPADDING",    (0, 1), (-1, 1), 8),
+        ("BOTTOMPADDING", (0, 1), (-1, 1), 14),
+        ("ALIGN",         (0, 0), (-1, -1), "CENTER"),
     ]))
-    story.append(t)
+    story.append(hdr)
+    story.append(Spacer(1, 1.2 * cm))
 
-    story.append(Spacer(1, 0.4 * cm))
+    story.append(P(datetime.now().strftime("%A, %d %B %Y"),
+                   fontSize=22, fontName="Helvetica-Bold",
+                   alignment=TA_CENTER, textColor=NAVY, spaceAfter=4))
+    story.append(P("Financial Markets Technical Analysis",
+                   fontSize=12, alignment=TA_CENTER, textColor=GRAY, spaceAfter=2))
+    story.append(P(f"Timeframe: {tf_label}",
+                   fontSize=10, alignment=TA_CENTER, textColor=GRAY))
+    story.append(Spacer(1, 1.2 * cm))
+    story.append(HRFlowable(width="100%", thickness=1, color=NAVY))
+    story.append(Spacer(1, 1.0 * cm))
 
-    # Key levels table
-    if swing_highs or swing_lows:
-        story.append(Paragraph("Key Price Levels (Swing Highs / Lows)", section_style))
-        max_rows = max(len(swing_highs), len(swing_lows))
-        level_data = [["Resistance Level", "Support Level"]]
-        for i in range(max_rows):
-            r = f"{swing_highs[i]:,.2f}" if i < len(swing_highs) else "—"
-            s = f"{swing_lows[i]:,.2f}" if i < len(swing_lows) else "—"
-            level_data.append([r, s])
-        lt = Table(level_data, colWidths=[5 * cm, 5 * cm])
-        lt.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#ef5350")),
-            ("TEXTCOLOR",  (0, 0), (0, 0), colors.white),
-            ("BACKGROUND", (1, 0), (1, 0), colors.HexColor("#26a69a")),
-            ("TEXTCOLOR",  (1, 0), (1, 0), colors.white),
-            ("FONTNAME",   (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE",   (0, 0), (-1, -1), 9),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f4f4f8")]),
-            ("GRID",       (0, 0), (-1, -1), 0.5, colors.HexColor("#cccccc")),
-            ("VALIGN",     (0, 0), (-1, -1), "MIDDLE"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 6),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-            ("TOPPADDING",  (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    story.append(P("ASSETS COVERED IN THIS REPORT",
+                   fontSize=8, fontName="Helvetica-Bold",
+                   alignment=TA_CENTER, textColor=GRAY, spaceAfter=8))
+
+    # Cover asset cards
+    lbl_g = _bias_label(score_gold);  hex_g = _bias_hex(score_gold)
+    lbl_n = _bias_label(score_nq);    hex_n = _bias_hex(score_nq)
+    close_g = float(df_gold["Close"].iloc[-1])
+    close_n = float(df_nq["Close"].iloc[-1])
+    rsi_g   = float(rsi(df_gold["Close"]).iloc[-1])
+    rsi_n   = float(rsi(df_nq["Close"]).iloc[-1])
+
+    cards = Table(
+        [
+            [P("<b>XAUUSD – Gold</b><br/>Gold Futures (GC=F)",
+               fontSize=11, alignment=TA_CENTER, leading=16),
+             P("<b>USTEC – Nasdaq 100</b><br/>Nasdaq 100 Futures (NQ=F)",
+               fontSize=11, alignment=TA_CENTER, leading=16)],
+            [P(f"<font color='{hex_g}'><b>{score_gold:.1f} / 100</b></font>",
+               fontSize=22, alignment=TA_CENTER),
+             P(f"<font color='{hex_n}'><b>{score_nq:.1f} / 100</b></font>",
+               fontSize=22, alignment=TA_CENTER)],
+            [P(f"<font color='{hex_g}'><b>{lbl_g}</b></font>",
+               fontSize=13, alignment=TA_CENTER),
+             P(f"<font color='{hex_n}'><b>{lbl_n}</b></font>",
+               fontSize=13, alignment=TA_CENTER)],
+            [P(f"Last: {close_g:,.2f}  ·  RSI: {rsi_g:.1f}",
+               fontSize=9, alignment=TA_CENTER, textColor=GRAY),
+             P(f"Last: {close_n:,.2f}  ·  RSI: {rsi_n:.1f}",
+               fontSize=9, alignment=TA_CENTER, textColor=GRAY)],
+        ],
+        colWidths=[W * 0.48, W * 0.48],
+        hAlign="CENTER",
+    )
+    cards.setStyle(TableStyle([
+        ("BACKGROUND",    (0, 0), (0, -1), colors.HexColor("#fdf8ed")),
+        ("BACKGROUND",    (1, 0), (1, -1), colors.HexColor("#edf8f7")),
+        ("BOX",           (0, 0), (0, -1), 1.2, colors.HexColor("#d4b85a")),
+        ("BOX",           (1, 0), (1, -1), 1.2, colors.HexColor("#7ec8c2")),
+        ("TOPPADDING",    (0, 0), (-1, -1), 8),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+        ("VALIGN",        (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    story.append(cards)
+    story.append(Spacer(1, 2.5 * cm))
+    story.append(HRFlowable(width="100%", thickness=0.5, color=LINE))
+    story.append(Spacer(1, 0.6 * cm))
+    story.append(P(
+        "This report is generated automatically from real-time market data via Yahoo Finance. "
+        "Technical indicators: EMA (9, 21, 50, 200), RSI (14), MACD (12/26/9), ATR (14). "
+        "Bias score is composite: RSI 30 pts · MACD Cross 25 pts · EMA Stack 30 pts · Price vs EMA200 15 pts. "
+        "For informational purposes only — not investment advice.",
+        fontSize=7.5, alignment=TA_CENTER, textColor=GRAY, leading=11,
+    ))
+    story.append(PageBreak())
+
+    # ════════════════════════════════════════════════════════════════════════
+    # ASSET SECTIONS
+    # ════════════════════════════════════════════════════════════════════════
+    for label, ticker_sym, df_a, fig_a, score_a, bd_a in [
+        ("XAUUSD – Gold",       "GC=F", df_gold, fig_gold, score_gold, bd_gold),
+        ("USTEC – Nasdaq 100",  "NQ=F", df_nq,   fig_nq,   score_nq,   bd_nq),
+    ]:
+        # Section header
+        story.append(section_bar(label, ticker_sym))
+        story.append(Spacer(1, 0.3 * cm))
+
+        # Gauge image + stats table side by side
+        gauge_fig = gauge_chart(score_a, label, bd_a)
+        gauge_img = _try_img(gauge_fig, 680, 320, 9.5 * cm, 4.5 * cm)
+        st_tbl    = stats_table(df_a)
+        combo = Table([[gauge_img, st_tbl]],
+                      colWidths=[9.8 * cm, W - 9.8 * cm])
+        combo.setStyle(TableStyle([
+            ("VALIGN",      (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING",(0, 0), (-1, -1), 0),
         ]))
-        story.append(lt)
+        story.append(combo)
+        story.append(Spacer(1, 0.35 * cm))
 
-    # Market bias summary
-    story.append(Spacer(1, 0.4 * cm))
-    story.append(Paragraph("Market Bias Summary", section_style))
+        # Candlestick chart — full width
+        chart_h_pt = 8.8 * cm
+        chart_img = _try_img(fig_a, 1400, 740, W, chart_h_pt)
+        story.append(chart_img)
+        story.append(Spacer(1, 0.35 * cm))
 
-    bias_lines = []
-    # EMA stack
-    if ema_vals[9] > ema_vals[21] > ema_vals[50]:
-        bias_lines.append("• EMA stack is bullish (9 > 21 > 50).")
-    elif ema_vals[9] < ema_vals[21] < ema_vals[50]:
-        bias_lines.append("• EMA stack is bearish (9 < 21 < 50).")
-    else:
-        bias_lines.append("• EMA stack is mixed — no clear trend alignment.")
-    # RSI
-    if rsi_v > 70:
-        bias_lines.append(f"• RSI at {rsi_v:.1f} — overbought; watch for reversal or consolidation.")
-    elif rsi_v < 30:
-        bias_lines.append(f"• RSI at {rsi_v:.1f} — oversold; potential bounce zone.")
-    else:
-        bias_lines.append(f"• RSI at {rsi_v:.1f} — neutral momentum.")
-    # MACD
-    if float(macd_l.iloc[-1]) > float(macd_s.iloc[-1]):
-        bias_lines.append("• MACD line above signal — bullish momentum.")
-    else:
-        bias_lines.append("• MACD line below signal — bearish momentum.")
-    # ATR
-    atr_mean = float(atr(df["High"], df["Low"], df["Close"]).mean())
-    if atr_v > atr_mean * 1.2:
-        bias_lines.append(f"• ATR ({atr_v:,.2f}) elevated vs average ({atr_mean:,.2f}) — high volatility environment.")
-    else:
-        bias_lines.append(f"• ATR ({atr_v:,.2f}) within normal range — stable volatility.")
+        # Key levels
+        story.append(P("<b>Key Price Levels</b>", fontSize=9,
+                       textColor=NAVY, spaceAfter=3))
+        story.append(levels_table(df_a))
+        story.append(Spacer(1, 0.35 * cm))
 
-    for line in bias_lines:
-        story.append(Paragraph(line, styles["Normal"]))
-        story.append(Spacer(1, 0.1 * cm))
+        # Bias analysis bullets
+        story.append(P("<b>Technical Bias Analysis</b>", fontSize=9,
+                       textColor=NAVY, spaceAfter=3))
+        for item in bias_bullets(df_a, score_a, bd_a):
+            story.append(item)
+
+        story.append(PageBreak())
+
+    # Remove trailing page break
+    if story and isinstance(story[-1], PageBreak):
+        story.pop()
 
     doc.build(story)
     return buf.getvalue()
@@ -607,23 +785,45 @@ with tab_data:
     )
 
 with tab_report:
-    st.markdown("### 📄 Weekly Analysis Report")
+    st.markdown("### 📄 Markets Research — Weekly Note")
     st.markdown(
-        "Generate a PDF report containing the chart, technical indicator readings, "
-        "key price levels, and a market bias summary for the currently selected asset and timeframe."
+        "Generates a professional 3-page PDF report: **cover page** with date and asset scores, "
+        "then one full page per asset with the bias gauge, candlestick chart, key levels, and bias analysis."
     )
 
+    missing = []
+    if df_gold.empty: missing.append("XAUUSD")
+    if df_nq.empty:   missing.append("USTEC")
+    if missing:
+        st.warning(f"Data unavailable for {', '.join(missing)} — PDF will be incomplete.")
+
     if st.button("Generate PDF Report", type="primary", use_container_width=True):
-        with st.spinner("Rendering chart and building PDF…"):
+        with st.spinner("Rendering charts and building PDF (this takes ~15 s)…"):
             try:
-                fig_pdf = build_chart(df, asset_name, [9, 21, 50, 200], True)
-                pdf_bytes = generate_pdf(df, asset_name, fig_pdf)
-                fname = (
-                    f"weekly_report_{asset_name.split('–')[0].strip().replace(' ','_')}_"
-                    f"{datetime.now().strftime('%Y%m%d')}.pdf"
+                fig_pdf_gold = build_chart(
+                    df_gold if not df_gold.empty else df,
+                    "XAUUSD – Gold", [9, 21, 50, 200], True,
                 )
+                fig_pdf_nq = build_chart(
+                    df_nq if not df_nq.empty else df,
+                    "USTEC – Nasdaq 100", [9, 21, 50, 200], True,
+                )
+                s_gold = score_gold if not df_gold.empty else 50.0
+                s_nq   = score_nq   if not df_nq.empty   else 50.0
+                b_gold = breakdown_gold if not df_gold.empty else {}
+                b_nq   = breakdown_nq   if not df_nq.empty   else {}
+
+                pdf_bytes = generate_pdf(
+                    df_gold if not df_gold.empty else df,
+                    df_nq   if not df_nq.empty   else df,
+                    fig_pdf_gold,
+                    fig_pdf_nq,
+                    s_gold, b_gold,
+                    s_nq,   b_nq,
+                )
+                fname = f"markets_weekly_note_{datetime.now().strftime('%Y%m%d')}.pdf"
                 st.download_button(
-                    label="⬇ Download PDF Report",
+                    label="⬇ Download PDF — Markets Research Weekly Note",
                     data=pdf_bytes,
                     file_name=fname,
                     mime="application/pdf",
