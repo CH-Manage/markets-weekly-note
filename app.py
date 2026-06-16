@@ -1,0 +1,487 @@
+import streamlit as st
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+from datetime import datetime, timedelta
+import io
+import warnings
+
+warnings.filterwarnings("ignore")
+
+# ── Page config ──────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="Markets Analysis Dashboard",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── Asset definitions ─────────────────────────────────────────────────────────
+ASSETS = {
+    "XAUUSD – Gold": "GC=F",
+    "USTEC – Nasdaq 100": "NQ=F",
+}
+
+TIMEFRAMES = {
+    "1 Week (1h bars)":   ("7d",  "1h"),
+    "1 Month (4h bars)":  ("1mo", "1h"),
+    "3 Months (1d bars)": ("3mo", "1d"),
+    "6 Months (1d bars)": ("6mo", "1d"),
+    "1 Year (1wk bars)":  ("1y",  "1wk"),
+}
+
+# ── Indicator helpers ─────────────────────────────────────────────────────────
+def ema(series: pd.Series, period: int) -> pd.Series:
+    return series.ewm(span=period, adjust=False).mean()
+
+def rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0).rolling(period).mean()
+    loss = (-delta.clip(upper=0)).rolling(period).mean()
+    rs = gain / loss.replace(0, np.nan)
+    return 100 - (100 / (1 + rs))
+
+def macd(series: pd.Series, fast=12, slow=26, signal=9):
+    ema_f = ema(series, fast)
+    ema_s = ema(series, slow)
+    line = ema_f - ema_s
+    sig = ema(line, signal)
+    hist = line - sig
+    return line, sig, hist
+
+def atr(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1
+    ).max(axis=1)
+    return tr.rolling(period).mean()
+
+def pivot_levels(df: pd.DataFrame, lookback: int = 10):
+    """Return recent swing highs and lows from OHLC data."""
+    highs, lows = [], []
+    for i in range(lookback, len(df) - lookback):
+        window_h = df["High"].iloc[i - lookback : i + lookback + 1]
+        window_l = df["Low"].iloc[i - lookback : i + lookback + 1]
+        if df["High"].iloc[i] == window_h.max():
+            highs.append(df["High"].iloc[i])
+        if df["Low"].iloc[i] == window_l.min():
+            lows.append(df["Low"].iloc[i])
+    return sorted(set(highs))[-4:], sorted(set(lows))[:4]
+
+# ── Data loader ───────────────────────────────────────────────────────────────
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_data(ticker: str, period: str, interval: str) -> pd.DataFrame:
+    df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=True)
+    if df.empty:
+        return df
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df.index = pd.to_datetime(df.index)
+    if df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    df = df.dropna()
+    return df
+
+# ── Chart builder ─────────────────────────────────────────────────────────────
+def build_chart(df: pd.DataFrame, asset_name: str, ema_periods: list, show_levels: bool) -> go.Figure:
+    macd_line, macd_sig, macd_hist = macd(df["Close"])
+    rsi_vals = rsi(df["Close"])
+    atr_vals = atr(df["High"], df["Low"], df["Close"])
+
+    fig = make_subplots(
+        rows=4, cols=1,
+        shared_xaxes=True,
+        row_heights=[0.55, 0.15, 0.15, 0.15],
+        vertical_spacing=0.02,
+        subplot_titles=(f"{asset_name} – Candlestick", "MACD", "RSI (14)", "ATR (14)"),
+    )
+
+    # ── Candlestick ──────────────────────────────────────────────────────────
+    fig.add_trace(go.Candlestick(
+        x=df.index, open=df["Open"], high=df["High"],
+        low=df["Low"], close=df["Close"],
+        name="Price",
+        increasing_line_color="#26a69a",
+        decreasing_line_color="#ef5350",
+        increasing_fillcolor="#26a69a",
+        decreasing_fillcolor="#ef5350",
+    ), row=1, col=1)
+
+    ema_colors = {9: "#f0e040", 21: "#ff9800", 50: "#2196f3", 200: "#9c27b0"}
+    for p in ema_periods:
+        fig.add_trace(go.Scatter(
+            x=df.index, y=ema(df["Close"], p),
+            name=f"EMA {p}", line=dict(color=ema_colors.get(p, "#ffffff"), width=1.2),
+            hovertemplate=f"EMA {p}: %{{y:.2f}}<extra></extra>",
+        ), row=1, col=1)
+
+    if show_levels:
+        swing_highs, swing_lows = pivot_levels(df)
+        for lvl in swing_highs:
+            fig.add_hline(y=lvl, line=dict(color="rgba(239,83,80,0.6)", width=1, dash="dot"),
+                          row=1, col=1)
+        for lvl in swing_lows:
+            fig.add_hline(y=lvl, line=dict(color="rgba(38,166,154,0.6)", width=1, dash="dot"),
+                          row=1, col=1)
+
+    # ── MACD ─────────────────────────────────────────────────────────────────
+    colors = ["#26a69a" if v >= 0 else "#ef5350" for v in macd_hist.fillna(0)]
+    fig.add_trace(go.Bar(x=df.index, y=macd_hist, name="MACD Hist",
+                         marker_color=colors, showlegend=False), row=2, col=1)
+    fig.add_trace(go.Scatter(x=df.index, y=macd_line, name="MACD",
+                             line=dict(color="#2196f3", width=1.2)), row=2, col=1)
+    fig.add_trace(go.Scatter(x=df.index, y=macd_sig, name="Signal",
+                             line=dict(color="#ff9800", width=1.2)), row=2, col=1)
+
+    # ── RSI ───────────────────────────────────────────────────────────────────
+    fig.add_trace(go.Scatter(x=df.index, y=rsi_vals, name="RSI",
+                             line=dict(color="#ab47bc", width=1.4)), row=3, col=1)
+    fig.add_hline(y=70, line=dict(color="rgba(239,83,80,0.5)", width=1, dash="dash"), row=3, col=1)
+    fig.add_hline(y=30, line=dict(color="rgba(38,166,154,0.5)", width=1, dash="dash"), row=3, col=1)
+    fig.add_hline(y=50, line=dict(color="rgba(150,150,150,0.3)", width=1, dash="dot"), row=3, col=1)
+
+    # ── ATR ───────────────────────────────────────────────────────────────────
+    fig.add_trace(go.Scatter(x=df.index, y=atr_vals, name="ATR",
+                             line=dict(color="#ff7043", width=1.4),
+                             fill="tozeroy", fillcolor="rgba(255,112,67,0.1)"), row=4, col=1)
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0e1117",
+        plot_bgcolor="#161b22",
+        font=dict(family="Inter, sans-serif", size=12, color="#c9d1d9"),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1,
+                    bgcolor="rgba(0,0,0,0.3)", bordercolor="rgba(255,255,255,0.1)", borderwidth=1),
+        margin=dict(t=40, b=10, l=60, r=20),
+        xaxis_rangeslider_visible=False,
+        height=820,
+        hovermode="x unified",
+    )
+    fig.update_yaxes(gridcolor="rgba(255,255,255,0.05)", zerolinecolor="rgba(255,255,255,0.1)")
+    fig.update_xaxes(gridcolor="rgba(255,255,255,0.03)", showspikes=True,
+                     spikecolor="rgba(255,255,255,0.3)", spikethickness=1)
+
+    # RSI y-axis fixed range
+    fig.update_yaxes(range=[0, 100], row=3, col=1)
+
+    return fig
+
+# ── Summary stats card ────────────────────────────────────────────────────────
+def stats_row(df: pd.DataFrame):
+    close = df["Close"].iloc[-1]
+    prev  = df["Close"].iloc[-2]
+    chg   = close - prev
+    pct   = chg / prev * 100
+    high  = df["High"].max()
+    low   = df["Low"].min()
+    rsi_v = rsi(df["Close"]).iloc[-1]
+    atr_v = atr(df["High"], df["Low"], df["Close"]).iloc[-1]
+    macd_l, macd_s, _ = macd(df["Close"])
+    macd_cross = "🔼 Bullish" if macd_l.iloc[-1] > macd_s.iloc[-1] else "🔽 Bearish"
+
+    col1, col2, col3, col4, col5, col6 = st.columns(6)
+    col1.metric("Last Price", f"{close:,.2f}", f"{chg:+.2f} ({pct:+.2f}%)")
+    col2.metric("Period High", f"{high:,.2f}")
+    col3.metric("Period Low",  f"{low:,.2f}")
+    col4.metric("RSI (14)", f"{rsi_v:.1f}",
+                "Overbought" if rsi_v > 70 else ("Oversold" if rsi_v < 30 else "Neutral"))
+    col5.metric("ATR (14)", f"{atr_v:,.2f}")
+    col6.metric("MACD Cross", macd_cross)
+
+# ── PDF export ────────────────────────────────────────────────────────────────
+def generate_pdf(df: pd.DataFrame, asset_name: str, fig: go.Figure) -> bytes:
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib import colors
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import cm
+    from reportlab.platypus import (
+        SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
+    )
+    from reportlab.lib.enums import TA_CENTER, TA_LEFT
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=landscape(A4),
+        leftMargin=1.5 * cm, rightMargin=1.5 * cm,
+        topMargin=1.5 * cm, bottomMargin=1.5 * cm,
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle("Title", parent=styles["Heading1"],
+                                 fontSize=18, spaceAfter=6, alignment=TA_CENTER,
+                                 textColor=colors.HexColor("#1a1a2e"))
+    subtitle_style = ParagraphStyle("Sub", parent=styles["Normal"],
+                                    fontSize=10, spaceAfter=14, alignment=TA_CENTER,
+                                    textColor=colors.HexColor("#555555"))
+    section_style = ParagraphStyle("Section", parent=styles["Heading2"],
+                                   fontSize=12, spaceBefore=12, spaceAfter=4,
+                                   textColor=colors.HexColor("#1a1a2e"))
+
+    story = []
+
+    # Title
+    story.append(Paragraph(f"Weekly Market Analysis Report", title_style))
+    story.append(Paragraph(
+        f"{asset_name}  ·  Generated {datetime.now().strftime('%A, %d %B %Y %H:%M UTC')}",
+        subtitle_style,
+    ))
+
+    # Chart image (export with kaleido)
+    try:
+        img_bytes = fig.to_image(format="png", width=1100, height=600, scale=1.5)
+        img_buf = io.BytesIO(img_bytes)
+        story.append(Image(img_buf, width=24 * cm, height=13 * cm))
+    except Exception:
+        story.append(Paragraph("⚠ Chart image unavailable (kaleido not installed).", styles["Normal"]))
+
+    story.append(Spacer(1, 0.4 * cm))
+
+    # Key statistics table
+    close = float(df["Close"].iloc[-1])
+    prev  = float(df["Close"].iloc[-2])
+    chg   = close - prev
+    pct   = chg / prev * 100
+    rsi_v = float(rsi(df["Close"]).iloc[-1])
+    atr_v = float(atr(df["High"], df["Low"], df["Close"]).iloc[-1])
+    macd_l, macd_s, macd_h = macd(df["Close"])
+    period_high = float(df["High"].max())
+    period_low  = float(df["Low"].min())
+    swing_highs, swing_lows = pivot_levels(df)
+
+    ema_vals = {p: float(ema(df["Close"], p).iloc[-1]) for p in [9, 21, 50, 200]}
+
+    story.append(Paragraph("Key Statistics", section_style))
+    stat_data = [
+        ["Metric", "Value", "Metric", "Value"],
+        ["Last Price", f"{close:,.2f}", "Period High", f"{period_high:,.2f}"],
+        ["Change", f"{chg:+.2f} ({pct:+.2f}%)", "Period Low", f"{period_low:,.2f}"],
+        ["RSI (14)", f"{rsi_v:.1f} ({'Overbought' if rsi_v > 70 else 'Oversold' if rsi_v < 30 else 'Neutral'})",
+         "ATR (14)", f"{atr_v:,.2f}"],
+        ["MACD Line", f"{float(macd_l.iloc[-1]):,.4f}",
+         "MACD Signal", f"{float(macd_s.iloc[-1]):,.4f}"],
+        ["EMA 9", f"{ema_vals[9]:,.2f}", "EMA 21", f"{ema_vals[21]:,.2f}"],
+        ["EMA 50", f"{ema_vals[50]:,.2f}", "EMA 200", f"{ema_vals[200]:,.2f}"],
+    ]
+    t = Table(stat_data, colWidths=[5 * cm, 5 * cm, 5 * cm, 5 * cm])
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1a1a2e")),
+        ("TEXTCOLOR",  (0, 0), (-1, 0), colors.white),
+        ("FONTNAME",   (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE",   (0, 0), (-1, -1), 9),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f4f4f8")]),
+        ("GRID",       (0, 0), (-1, -1), 0.5, colors.HexColor("#cccccc")),
+        ("VALIGN",     (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING",  (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(t)
+
+    story.append(Spacer(1, 0.4 * cm))
+
+    # Key levels table
+    if swing_highs or swing_lows:
+        story.append(Paragraph("Key Price Levels (Swing Highs / Lows)", section_style))
+        max_rows = max(len(swing_highs), len(swing_lows))
+        level_data = [["Resistance Level", "Support Level"]]
+        for i in range(max_rows):
+            r = f"{swing_highs[i]:,.2f}" if i < len(swing_highs) else "—"
+            s = f"{swing_lows[i]:,.2f}" if i < len(swing_lows) else "—"
+            level_data.append([r, s])
+        lt = Table(level_data, colWidths=[5 * cm, 5 * cm])
+        lt.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#ef5350")),
+            ("TEXTCOLOR",  (0, 0), (0, 0), colors.white),
+            ("BACKGROUND", (1, 0), (1, 0), colors.HexColor("#26a69a")),
+            ("TEXTCOLOR",  (1, 0), (1, 0), colors.white),
+            ("FONTNAME",   (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE",   (0, 0), (-1, -1), 9),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f4f4f8")]),
+            ("GRID",       (0, 0), (-1, -1), 0.5, colors.HexColor("#cccccc")),
+            ("VALIGN",     (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING",  (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        story.append(lt)
+
+    # Market bias summary
+    story.append(Spacer(1, 0.4 * cm))
+    story.append(Paragraph("Market Bias Summary", section_style))
+
+    bias_lines = []
+    # EMA stack
+    if ema_vals[9] > ema_vals[21] > ema_vals[50]:
+        bias_lines.append("• EMA stack is bullish (9 > 21 > 50).")
+    elif ema_vals[9] < ema_vals[21] < ema_vals[50]:
+        bias_lines.append("• EMA stack is bearish (9 < 21 < 50).")
+    else:
+        bias_lines.append("• EMA stack is mixed — no clear trend alignment.")
+    # RSI
+    if rsi_v > 70:
+        bias_lines.append(f"• RSI at {rsi_v:.1f} — overbought; watch for reversal or consolidation.")
+    elif rsi_v < 30:
+        bias_lines.append(f"• RSI at {rsi_v:.1f} — oversold; potential bounce zone.")
+    else:
+        bias_lines.append(f"• RSI at {rsi_v:.1f} — neutral momentum.")
+    # MACD
+    if float(macd_l.iloc[-1]) > float(macd_s.iloc[-1]):
+        bias_lines.append("• MACD line above signal — bullish momentum.")
+    else:
+        bias_lines.append("• MACD line below signal — bearish momentum.")
+    # ATR
+    atr_mean = float(atr(df["High"], df["Low"], df["Close"]).mean())
+    if atr_v > atr_mean * 1.2:
+        bias_lines.append(f"• ATR ({atr_v:,.2f}) elevated vs average ({atr_mean:,.2f}) — high volatility environment.")
+    else:
+        bias_lines.append(f"• ATR ({atr_v:,.2f}) within normal range — stable volatility.")
+
+    for line in bias_lines:
+        story.append(Paragraph(line, styles["Normal"]))
+        story.append(Spacer(1, 0.1 * cm))
+
+    doc.build(story)
+    return buf.getvalue()
+
+# ── Sidebar ───────────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.title("⚙️ Settings")
+    st.markdown("---")
+
+    asset_name = st.selectbox("Asset", list(ASSETS.keys()))
+    ticker = ASSETS[asset_name]
+
+    tf_label = st.selectbox("Timeframe", list(TIMEFRAMES.keys()), index=1)
+    period, interval = TIMEFRAMES[tf_label]
+
+    st.markdown("---")
+    st.subheader("Indicators")
+    ema_opts = st.multiselect(
+        "EMA Periods",
+        options=[9, 21, 50, 200],
+        default=[9, 21, 50, 200],
+    )
+    show_levels = st.toggle("Key Levels (Swing H/L)", value=True)
+
+    st.markdown("---")
+    refresh = st.button("🔄 Refresh Data", use_container_width=True)
+
+# ── Clear cache on manual refresh ────────────────────────────────────────────
+if refresh:
+    st.cache_data.clear()
+
+# ── Main content ──────────────────────────────────────────────────────────────
+st.title("📈 Financial Markets Analysis")
+st.caption(f"Live data via Yahoo Finance · {datetime.now().strftime('%d %b %Y %H:%M UTC')}")
+
+with st.spinner(f"Fetching {asset_name} data…"):
+    df = load_data(ticker, period, interval)
+
+if df.empty:
+    st.error(f"Could not retrieve data for {asset_name} ({ticker}). Yahoo Finance may not support this ticker/interval combination. Try a different timeframe.")
+    st.stop()
+
+# Stats row
+st.markdown("### Summary")
+stats_row(df)
+
+st.divider()
+
+# Tabs
+tab_chart, tab_levels, tab_data, tab_report = st.tabs(
+    ["📊 Chart", "🎯 Key Levels", "🗂 Raw Data", "📄 Weekly Report"]
+)
+
+with tab_chart:
+    fig = build_chart(df, asset_name, ema_opts, show_levels)
+    st.plotly_chart(fig, use_container_width=True)
+
+with tab_levels:
+    swing_highs, swing_lows = pivot_levels(df)
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("#### 🔴 Resistance (Swing Highs)")
+        if swing_highs:
+            close_now = float(df["Close"].iloc[-1])
+            for lvl in reversed(swing_highs):
+                dist = (lvl - close_now) / close_now * 100
+                st.metric(f"{lvl:,.2f}", f"+{dist:.2f}% from current")
+        else:
+            st.info("Not enough data for swing high detection.")
+
+    with c2:
+        st.markdown("#### 🟢 Support (Swing Lows)")
+        if swing_lows:
+            close_now = float(df["Close"].iloc[-1])
+            for lvl in swing_lows:
+                dist = (close_now - lvl) / close_now * 100
+                st.metric(f"{lvl:,.2f}", f"-{dist:.2f}% from current")
+        else:
+            st.info("Not enough data for swing low detection.")
+
+    st.divider()
+    st.markdown("#### EMA Values")
+    ema_data = {
+        "EMA 9":   [round(float(ema(df["Close"], 9).iloc[-1]),  2)],
+        "EMA 21":  [round(float(ema(df["Close"], 21).iloc[-1]), 2)],
+        "EMA 50":  [round(float(ema(df["Close"], 50).iloc[-1]), 2)],
+        "EMA 200": [round(float(ema(df["Close"], 200).iloc[-1]),2)],
+    }
+    st.dataframe(pd.DataFrame(ema_data), use_container_width=True)
+
+with tab_data:
+    display_df = df.copy()
+    display_df["EMA_9"]  = ema(df["Close"], 9).round(2)
+    display_df["EMA_21"] = ema(df["Close"], 21).round(2)
+    display_df["EMA_50"] = ema(df["Close"], 50).round(2)
+    display_df["EMA_200"]= ema(df["Close"], 200).round(2)
+    display_df["RSI_14"] = rsi(df["Close"]).round(2)
+    ml, ms, mh = macd(df["Close"])
+    display_df["MACD"]       = ml.round(4)
+    display_df["MACD_Signal"]= ms.round(4)
+    display_df["MACD_Hist"]  = mh.round(4)
+    display_df["ATR_14"]     = atr(df["High"], df["Low"], df["Close"]).round(2)
+    display_df = display_df.sort_index(ascending=False)
+
+    st.markdown(f"**{len(display_df)} bars · {interval} interval**")
+    st.dataframe(display_df.style.format("{:.2f}", subset=["Open","High","Low","Close","Volume"]), use_container_width=True)
+
+    csv = display_df.to_csv().encode("utf-8")
+    st.download_button(
+        "⬇ Download CSV",
+        data=csv,
+        file_name=f"{asset_name.split('–')[0].strip()}_{interval}_{datetime.now().strftime('%Y%m%d')}.csv",
+        mime="text/csv",
+    )
+
+with tab_report:
+    st.markdown("### 📄 Weekly Analysis Report")
+    st.markdown(
+        "Generate a PDF report containing the chart, technical indicator readings, "
+        "key price levels, and a market bias summary for the currently selected asset and timeframe."
+    )
+
+    if st.button("Generate PDF Report", type="primary", use_container_width=True):
+        with st.spinner("Rendering chart and building PDF…"):
+            try:
+                fig_pdf = build_chart(df, asset_name, [9, 21, 50, 200], True)
+                pdf_bytes = generate_pdf(df, asset_name, fig_pdf)
+                fname = (
+                    f"weekly_report_{asset_name.split('–')[0].strip().replace(' ','_')}_"
+                    f"{datetime.now().strftime('%Y%m%d')}.pdf"
+                )
+                st.download_button(
+                    label="⬇ Download PDF Report",
+                    data=pdf_bytes,
+                    file_name=fname,
+                    mime="application/pdf",
+                    use_container_width=True,
+                )
+                st.success("Report ready — click above to download.")
+            except Exception as e:
+                st.error(f"PDF generation failed: {e}")
+                st.exception(e)
