@@ -70,6 +70,125 @@ def pivot_levels(df: pd.DataFrame, lookback: int = 10):
             lows.append(df["Low"].iloc[i])
     return sorted(set(highs))[-4:], sorted(set(lows))[:4]
 
+# ── Market Bias Score ──────────────────────────────────────────────────────────
+def bias_score(df: pd.DataFrame) -> tuple[float, dict]:
+    """
+    Composite bull/bear score 0–100 from four components:
+      RSI (0–30 pts)      – normalised from RSI value
+      MACD cross (0–25 pts) – 25 if line > signal, else 0
+      EMA stack (0–30 pts)  – degree of bullish EMA alignment
+      Price vs EMA200 (0–15 pts) – 15 if close > EMA200
+    """
+    close = df["Close"]
+    rsi_v  = float(rsi(close).iloc[-1])
+    ml, ms, _ = macd(close)
+    macd_bull = float(ml.iloc[-1]) > float(ms.iloc[-1])
+
+    e9   = float(ema(close, 9).iloc[-1])
+    e21  = float(ema(close, 21).iloc[-1])
+    e50  = float(ema(close, 50).iloc[-1])
+    e200 = float(ema(close, 200).iloc[-1])
+    price = float(close.iloc[-1])
+
+    # RSI component: 0 → score 0, 100 → score 30
+    rsi_pts = round(min(max(rsi_v, 0), 100) / 100 * 30, 1)
+
+    # MACD component
+    macd_pts = 25.0 if macd_bull else 0.0
+
+    # EMA stack component (7 tiers)
+    if e9 > e21 > e50 > e200:
+        ema_pts = 30.0
+    elif e9 > e21 > e50:
+        ema_pts = 23.0
+    elif e9 > e21:
+        ema_pts = 16.0
+    elif e9 == e21:
+        ema_pts = 10.0
+    elif e9 < e21 < e50 < e200:
+        ema_pts = 0.0
+    elif e9 < e21 < e50:
+        ema_pts = 4.0
+    else:
+        ema_pts = 8.0
+
+    # Price vs EMA200
+    p200_pts = 15.0 if price > e200 else 0.0
+
+    total = round(rsi_pts + macd_pts + ema_pts + p200_pts, 1)
+    breakdown = {
+        "RSI": rsi_pts,
+        "MACD Cross": macd_pts,
+        "EMA Stack": ema_pts,
+        "Price vs EMA200": p200_pts,
+    }
+    return total, breakdown
+
+
+def gauge_chart(score: float, asset_name: str, breakdown: dict) -> go.Figure:
+    """Plotly gauge indicator for the bias score."""
+    if score >= 65:
+        color = "#26a69a"
+        label = "Bullish"
+    elif score >= 50:
+        color = "#66bb6a"
+        label = "Mildly Bullish"
+    elif score >= 40:
+        color = "#ffb74d"
+        label = "Neutral"
+    elif score >= 25:
+        color = "#ef8c34"
+        label = "Mildly Bearish"
+    else:
+        color = "#ef5350"
+        label = "Bearish"
+
+    breakdown_text = "  |  ".join(f"{k}: {v}" for k, v in breakdown.items())
+
+    fig = go.Figure(go.Indicator(
+        mode="gauge+number",
+        value=score,
+        number={"suffix": "", "font": {"size": 36, "color": color}},
+        title={
+            "text": (
+                f"<b>{asset_name}</b><br>"
+                f"<span style='font-size:14px;color:{color}'>{label}</span><br>"
+                f"<span style='font-size:10px;color:#888'>{breakdown_text}</span>"
+            ),
+            "font": {"size": 16, "color": "#c9d1d9"},
+        },
+        gauge={
+            "axis": {
+                "range": [0, 100],
+                "tickvals": [0, 25, 40, 50, 65, 100],
+                "ticktext": ["0", "25", "40", "50", "65", "100"],
+                "tickfont": {"color": "#888", "size": 10},
+            },
+            "bar": {"color": color, "thickness": 0.25},
+            "bgcolor": "#1a1f2e",
+            "borderwidth": 0,
+            "steps": [
+                {"range": [0,  25], "color": "rgba(239,83,80,0.18)"},
+                {"range": [25, 40], "color": "rgba(239,140,52,0.15)"},
+                {"range": [40, 50], "color": "rgba(255,183,77,0.12)"},
+                {"range": [50, 65], "color": "rgba(102,187,106,0.12)"},
+                {"range": [65,100], "color": "rgba(38,166,154,0.18)"},
+            ],
+            "threshold": {
+                "line": {"color": color, "width": 3},
+                "thickness": 0.8,
+                "value": score,
+            },
+        },
+    ))
+    fig.update_layout(
+        height=260,
+        margin=dict(t=80, b=10, l=30, r=30),
+        paper_bgcolor="#0e1117",
+        font=dict(family="Inter, sans-serif", color="#c9d1d9"),
+    )
+    return fig
+
 # ── Data loader ───────────────────────────────────────────────────────────────
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_data(ticker: str, period: str, interval: str) -> pd.DataFrame:
@@ -378,6 +497,35 @@ if refresh:
 st.title("📈 Financial Markets Analysis")
 st.caption(f"Live data via Yahoo Finance · {datetime.now().strftime('%d %b %Y %H:%M UTC')}")
 
+# ── Dual bias gauges (always both assets) ────────────────────────────────────
+st.markdown("### 🎯 Market Bias Score")
+st.caption("Composite 0–100 bull/bear gauge — RSI (30 pts) · MACD Cross (25 pts) · EMA Stack (30 pts) · Price vs EMA200 (15 pts)")
+
+gauge_col1, gauge_col2 = st.columns(2)
+
+with gauge_col1:
+    with st.spinner("Loading XAUUSD bias…"):
+        df_gold = load_data("GC=F", period, interval)
+    if not df_gold.empty:
+        score_gold, breakdown_gold = bias_score(df_gold)
+        st.plotly_chart(gauge_chart(score_gold, "XAUUSD – Gold", breakdown_gold),
+                        use_container_width=True, key="gauge_gold")
+    else:
+        st.warning("XAUUSD data unavailable")
+
+with gauge_col2:
+    with st.spinner("Loading USTEC bias…"):
+        df_nq = load_data("NQ=F", period, interval)
+    if not df_nq.empty:
+        score_nq, breakdown_nq = bias_score(df_nq)
+        st.plotly_chart(gauge_chart(score_nq, "USTEC – Nasdaq 100", breakdown_nq),
+                        use_container_width=True, key="gauge_nq")
+    else:
+        st.warning("USTEC data unavailable")
+
+st.divider()
+
+# ── Selected asset data ───────────────────────────────────────────────────────
 with st.spinner(f"Fetching {asset_name} data…"):
     df = load_data(ticker, period, interval)
 
