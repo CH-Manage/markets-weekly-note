@@ -324,15 +324,65 @@ def _bias_hex(score: float) -> str:
     if score >= 25: return "#ef8c34"
     return "#ef5350"
 
-def _try_img(fig: go.Figure, w_px: int, h_px: int, w_pt: float, h_pt: float):
+def _mpl_chart_img(df: pd.DataFrame, title: str, w_pt: float, h_pt: float):
+    """Render a candlestick + EMA overlay chart via mplfinance → reportlab Image."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import mplfinance as mpf
     from reportlab.platypus import Image as RLImage
+
+    PTS_PER_INCH = 72.0
+    w_in = w_pt / PTS_PER_INCH
+    h_in = h_pt / PTS_PER_INCH
+
+    df_mpf = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+    if not isinstance(df_mpf.index, pd.DatetimeIndex):
+        df_mpf.index = pd.to_datetime(df_mpf.index)
+    df_mpf = df_mpf.dropna(subset=["Open", "High", "Low", "Close"])
+
+    ema_cols = {9: "#2196f3", 21: "#ff9800", 50: "#9c27b0", 200: "#ef5350"}
+    adds = []
+    for period, color in ema_cols.items():
+        ev = ema(df["Close"], period).reindex(df_mpf.index)
+        if ev.notna().any():
+            adds.append(mpf.make_addplot(ev, color=color, width=1.3, label=f"EMA {period}"))
+
+    mpf_style = mpf.make_mpf_style(
+        base_mpf_style="charles",
+        marketcolors=mpf.make_marketcolors(
+            up="#26a69a", down="#ef5350",
+            edge="inherit", wick="inherit", volume="in",
+        ),
+        gridcolor="#e0e0e0",
+        gridstyle="--",
+        facecolor="white",
+        figcolor="white",
+        y_on_right=True,
+    )
+
+    buf = io.BytesIO()
     try:
-        img_bytes = fig.to_image(format="png", width=w_px, height=h_px, scale=2)
-        return RLImage(io.BytesIO(img_bytes), width=w_pt, height=h_pt)
-    except Exception as e:
-        from reportlab.lib.styles import getSampleStyleSheet
-        from reportlab.platypus import Paragraph as RLP
-        return RLP(f"[Chart unavailable: {e}]", getSampleStyleSheet()["Normal"])
+        mpf.plot(
+            df_mpf,
+            type="candle",
+            style=mpf_style,
+            title=f"\n{title}",
+            figsize=(w_in, h_in),
+            addplot=adds,
+            savefig=dict(fname=buf, format="png", dpi=150, bbox_inches="tight"),
+        )
+    except Exception:
+        fig, ax = plt.subplots(figsize=(w_in, h_in))
+        ax.plot(df_mpf.index, df_mpf["Close"], color="#0d1b2a", linewidth=1)
+        ax.set_title(title, fontsize=10)
+        ax.grid(True, alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(buf, format="png", dpi=150)
+        plt.close(fig)
+
+    buf.seek(0)
+    return RLImage(buf, width=w_pt, height=h_pt)
 
 
 # ── PDF export ────────────────────────────────────────────────────────────────
@@ -500,9 +550,8 @@ def generate_pdf(
     # ════════════════════════════════════════════════════════════════════════
     # COVER PAGE
     # ════════════════════════════════════════════════════════════════════════
-    story.append(Spacer(1, 1.5 * cm))
 
-    # Main header block
+    # Main header block — MARKETS RESEARCH first, then Weekly Note subtitle
     hdr = Table(
         [["MARKETS RESEARCH"], ["Weekly Note"]],
         colWidths=[W],
@@ -603,23 +652,55 @@ def generate_pdf(
         story.append(section_bar(label, ticker_sym))
         story.append(Spacer(1, 0.3 * cm))
 
-        # Gauge image + stats table side by side
-        gauge_fig = gauge_chart(score_a, label, bd_a)
-        gauge_img = _try_img(gauge_fig, 680, 320, 9.5 * cm, 4.5 * cm)
-        st_tbl    = stats_table(df_a)
-        combo = Table([[gauge_img, st_tbl]],
-                      colWidths=[9.8 * cm, W - 9.8 * cm])
+        # Score panel + stats table side by side (no kaleido needed)
+        hex_a   = _bias_hex(score_a)
+        lbl_a   = _bias_label(score_a)
+        panel_w = 9.0 * cm
+        fill_w  = panel_w * (score_a / 100)
+        empty_w = panel_w - fill_w
+        bar = Table([["", ""]], colWidths=[fill_w, empty_w], rowHeights=[10])
+        bar.setStyle(TableStyle([
+            ("BACKGROUND",    (0, 0), (0, 0), colors.HexColor(hex_a)),
+            ("BACKGROUND",    (1, 0), (1, 0), colors.HexColor("#dddddd")),
+            ("TOPPADDING",    (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ("LEFTPADDING",   (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING",  (0, 0), (-1, -1), 0),
+        ]))
+        bd_text = "  ·  ".join(f"{k}: {v}" for k, v in bd_a.items())
+        score_panel = Table(
+            [
+                [P(f"<b><font color='{hex_a}'>{score_a:.1f} / 100</font></b>",
+                   fontSize=26, leading=30)],
+                [bar],
+                [P(f"<b><font color='{hex_a}'>{lbl_a}</font></b>",
+                   fontSize=13, spaceBefore=4)],
+                [P(bd_text, fontSize=8, textColor=GRAY, spaceBefore=6)],
+            ],
+            colWidths=[panel_w],
+        )
+        score_panel.setStyle(TableStyle([
+            ("BACKGROUND",    (0, 0), (-1, -1), STRIPE),
+            ("BOX",           (0, 0), (-1, -1), 1, LINE),
+            ("TOPPADDING",    (0, 0), (-1, -1), 8),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+            ("LEFTPADDING",   (0, 0), (-1, -1), 10),
+            ("RIGHTPADDING",  (0, 0), (-1, -1), 10),
+        ]))
+        st_tbl = stats_table(df_a)
+        combo = Table([[score_panel, st_tbl]],
+                      colWidths=[panel_w + 0.4 * cm, W - panel_w - 0.4 * cm])
         combo.setStyle(TableStyle([
-            ("VALIGN",      (0, 0), (-1, -1), "MIDDLE"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 0),
-            ("RIGHTPADDING",(0, 0), (-1, -1), 0),
+            ("VALIGN",       (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING",  (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
         ]))
         story.append(combo)
         story.append(Spacer(1, 0.35 * cm))
 
-        # Candlestick chart — full width
-        chart_h_pt = 8.8 * cm
-        chart_img = _try_img(fig_a, 1400, 740, W, chart_h_pt)
+        # Candlestick chart via mplfinance — full width, no kaleido
+        chart_h_pt = 8.2 * cm
+        chart_img = _mpl_chart_img(df_a, label, W, chart_h_pt)
         story.append(chart_img)
         story.append(Spacer(1, 0.35 * cm))
 
