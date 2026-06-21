@@ -452,23 +452,26 @@ def generate_pdf(
         atr_v = float(atr(df["High"], df["Low"], df["Close"]).iloc[-1])
         ml, ms, _ = macd(df["Close"])
         ev = {p: float(ema(df["Close"], p).iloc[-1]) for p in [9, 21, 50, 200]}
+        rsi_tag = "OB" if rsi_v > 70 else ("OS" if rsi_v < 30 else "Ntrl")
         rows = [
-            ["Last Price",   f"{close:,.2f}",
-             "Period High",  f"{float(df['High'].max()):,.2f}"],
-            ["Change",       f"{chg:+.2f}  ({pct:+.2f}%)",
-             "Period Low",   f"{float(df['Low'].min()):,.2f}"],
-            ["RSI (14)",     f"{rsi_v:.1f}  ({'OB' if rsi_v>70 else 'OS' if rsi_v<30 else 'Neutral'})",
-             "ATR (14)",     f"{atr_v:,.2f}"],
-            ["MACD Line",    f"{float(ml.iloc[-1]):,.4f}",
-             "MACD Signal",  f"{float(ms.iloc[-1]):,.4f}"],
-            ["EMA 9 / 21",   f"{ev[9]:,.2f}  /  {ev[21]:,.2f}",
-             "EMA 50 / 200", f"{ev[50]:,.2f}  /  {ev[200]:,.2f}"],
+            ["Last Price",  f"{close:,.2f}",
+             "Period High", f"{float(df['High'].max()):,.2f}"],
+            ["Change",      f"{chg:+.2f} ({pct:+.2f}%)",
+             "Period Low",  f"{float(df['Low'].min()):,.2f}"],
+            ["RSI (14)",    f"{rsi_v:.1f} ({rsi_tag})",
+             "ATR (14)",    f"{atr_v:,.2f}"],
+            ["MACD Line",   f"{float(ml.iloc[-1]):,.4f}",
+             "MACD Sig.",   f"{float(ms.iloc[-1]):,.4f}"],
+            ["EMA 9",       f"{ev[9]:,.2f}",
+             "EMA 50",      f"{ev[50]:,.2f}"],
+            ["EMA 21",      f"{ev[21]:,.2f}",
+             "EMA 200",     f"{ev[200]:,.2f}"],
         ]
         tbl_w = avail_w if avail_w is not None else W
         CW = tbl_w / 4
-        t = Table(rows, colWidths=[CW * 0.9, CW * 1.1, CW * 0.9, CW * 1.1])
+        t = Table(rows, colWidths=[CW * 1.1, CW * 0.9, CW * 1.1, CW * 0.9])
         t.setStyle(TableStyle([
-            ("FONTSIZE",       (0, 0), (-1, -1), 8.5),
+            ("FONTSIZE",       (0, 0), (-1, -1), 7.5),
             ("FONTNAME",       (0, 0), (0, -1),  "Helvetica-Bold"),
             ("FONTNAME",       (2, 0), (2, -1),  "Helvetica-Bold"),
             ("TEXTCOLOR",      (0, 0), (0, -1),  NAVY),
