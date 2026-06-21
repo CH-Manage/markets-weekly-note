@@ -443,7 +443,7 @@ def generate_pdf(
         ]))
         return t
 
-    def stats_table(df: pd.DataFrame) -> Table:
+    def stats_table(df: pd.DataFrame, avail_w: float = None) -> Table:
         close = float(df["Close"].iloc[-1])
         prev  = float(df["Close"].iloc[-2])
         chg   = close - prev
@@ -464,7 +464,8 @@ def generate_pdf(
             ["EMA 9 / 21",   f"{ev[9]:,.2f}  /  {ev[21]:,.2f}",
              "EMA 50 / 200", f"{ev[50]:,.2f}  /  {ev[200]:,.2f}"],
         ]
-        CW = W / 4
+        tbl_w = avail_w if avail_w is not None else W
+        CW = tbl_w / 4
         t = Table(rows, colWidths=[CW * 0.9, CW * 1.1, CW * 0.9, CW * 1.1])
         t.setStyle(TableStyle([
             ("FONTSIZE",       (0, 0), (-1, -1), 8.5),
@@ -687,7 +688,7 @@ def generate_pdf(
             ("LEFTPADDING",   (0, 0), (-1, -1), 10),
             ("RIGHTPADDING",  (0, 0), (-1, -1), 10),
         ]))
-        st_tbl = stats_table(df_a)
+        st_tbl = stats_table(df_a, avail_w=W - panel_w - 0.4 * cm)
         combo = Table([[score_panel, st_tbl]],
                       colWidths=[panel_w + 0.4 * cm, W - panel_w - 0.4 * cm])
         combo.setStyle(TableStyle([
